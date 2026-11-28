@@ -52,18 +52,6 @@ class AlertStore:
                 return alert
         return None
 
-    def find_open_summary(self, manager_id: str, day: date) -> IntelAlert | None:
-        """First summary for the day that is not read yet (M1).
-
-        A read summary never absorbs new items; a later open summary for
-        the same day is the merge target instead.
-        """
-        for alert in self.alerts:
-            if (alert.manager_id == manager_id and alert.day == day
-                    and alert.status != "read"):
-                return alert
-        return None
-
     def find_summary_with_item(self, manager_id: str,
                                item_id: str) -> IntelAlert | None:
         for alert in self.alerts:
@@ -74,12 +62,16 @@ class AlertStore:
         return None
 
     def due_summaries(self, now: datetime) -> list[IntelAlert]:
-        """Summaries whose send time has arrived (M10, M13).
+        """Summaries whose send time has arrived (M10, M13, M17).
 
         Scheduled summaries whose scheduled_send_at has arrived, plus
         unread summaries whose update re-send failed and is still
         pending (pending_update). A plain unread summary is never
-        returned here: only a failed update is retried.
+        returned here: only a failed update is retried. A pending
+        summary is unread by rule (M17: mark_read refuses a summary
+        with pending_update set), so a read summary is never retried
+        into unread here; the rule is enforced in mark_read(), and
+        this scan trusts that invariant.
         """
         due: list[IntelAlert] = []
         for a in self.alerts:

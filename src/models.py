@@ -60,9 +60,10 @@ class IntelAlert:
         A re-sent update of the same summary carries the same
         notification_id, so the station-notification endpoint
         overwrites the earlier reminder instead of posting a second
-        reminder for the same summary. A fresh summary (e.g. one
-        started after the previous summary was read) has a different
-        alert_id and therefore a different notification_id.
+        reminder for the same summary. A fresh summary for another
+        day has a different alert_id and therefore a different
+        notification_id; a later item on the same day re-opens the
+        day's summary (M16) instead of starting a fresh one.
         """
         return self.alert_id
 

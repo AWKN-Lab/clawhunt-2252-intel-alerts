@@ -252,20 +252,44 @@ def test_m1_append_to_sent_unread_summary_resends_updated_version():
     assert notifier.sent[0]["item_count"] == 2
 
 
-def test_m1_append_after_read_creates_new_summary():
+def test_m16_append_after_read_reopens_same_summary():
+    """M16: strict AC1 -- a later item re-opens the day's summary.
+
+    AC1 allows exactly one summary per manager-day, read or not, so
+    a new item after read does not start a second summary: the same
+    summary is re-opened (back to unread) and re-sent under the same
+    notification id, with the new item count. No second summary and
+    no second notification record are created for the same day.
+    """
     store, notifier = make_env()
     first = approve(make_match("item-fict-001"), MORNING, store, notifier)
     assert mark_read(store, first.alert_id, _auth()) is True
     second = approve(make_match("item-fict-002"),
                      datetime(2026, 11, 28, 11, 0), store, notifier)
-    assert len(store.alerts) == 2
-    assert first.status == "read"
-    assert len(first.items) == 1
-    assert second is not first
-    assert len(second.items) == 1
-    assert second.items[0].item_id == "item-fict-002"
-    assert second.status == "unread"
-    assert len(notifier.sent) == 2
+    assert len(store.alerts) == 1
+    assert second is first
+    assert first.status == "unread"
+    assert len(first.items) == 2
+    assert first.items[1].item_id == "item-fict-002"
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == first.alert_id
+    assert notifier.sent[0]["item_count"] == 2
+
+
+def test_m16_three_items_one_summary_even_after_read():
+    """M16/AC1: 3 items in one day stay one summary even after read."""
+    store, notifier = make_env()
+    items = three_items()
+    approve(items[0], MORNING, store, notifier)
+    approve(items[1], datetime(2026, 11, 28, 11, 0), store, notifier)
+    assert mark_read(store, store.alerts[0].alert_id, _auth()) is True
+    approve(items[2], datetime(2026, 11, 28, 12, 0), store, notifier)
+    assert len(store.alerts) == 1
+    assert len(store.alerts[0].items) == 3
+    assert store.alerts[0].status == "unread"
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == store.alerts[0].alert_id
+    assert notifier.sent[0]["item_count"] == 3
 
 
 def test_m1_append_to_pending_summary_does_not_send_early():
@@ -429,22 +453,24 @@ def test_m12_resend_updates_same_notification_id():
     assert notifier.sent[0]["item_count"] == 2
 
 
-def test_m12_read_summary_new_notification_id():
-    """M12: a fresh summary after read gets its own notification id.
+def test_m16_read_summary_keeps_same_notification_id():
+    """M16: re-opening after read keeps the same notification id.
 
-    The read summary's record is never overwritten by the new
-    summary, and the new summary does not remind about the old items.
+    The re-opened summary re-sends under its original notification
+    id, so the notification record is overwritten in place with the
+    new item count; no second notification record is ever posted for
+    the same manager-day.
     """
     store, notifier = make_env()
     first = approve(make_match("item-fict-001"), MORNING, store, notifier)
     assert mark_read(store, first.alert_id, _auth()) is True
     second = approve(make_match("item-fict-002"),
                      datetime(2026, 11, 28, 11, 0), store, notifier)
-    assert second.notification_id != first.notification_id
-    ids = [r["notification_id"] for r in notifier.sent]
-    assert ids == [first.alert_id, second.alert_id]
-    assert notifier.sent[0]["item_count"] == 1
-    assert notifier.sent[1]["item_count"] == 1
+    assert second is first
+    assert second.notification_id == first.notification_id
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == first.alert_id
+    assert notifier.sent[0]["item_count"] == 2
 
 
 # --- M13: failed update re-send is flagged and retried ---
@@ -493,6 +519,38 @@ def test_m13_failed_update_keeps_new_item_registered_not_delivered():
                                                   "item-fict-002"]
     assert summary.pending_update is True
     assert summary.sent_at == MORNING
+
+
+# --- M17: a pending update cannot be closed before its retry ---
+
+def test_m17_failed_update_cannot_be_marked_read_until_retry():
+    """M17 counterexample: failed update -> read attempt -> retry.
+
+    A summary whose update re-send failed cannot be marked read: the
+    close is refused while pending_update is set, so the later retry
+    cannot resurrect a read summary as unread. Only after the retry
+    succeeds and clears the flag can the summary be closed, and it
+    then stays closed.
+    """
+    store, notifier = make_env()
+    summary = approve(make_match("item-fict-001"), MORNING, store, notifier)
+    failing = _FailingNotifier()
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, failing)
+    assert summary.pending_update is True
+    assert mark_read(store, summary.alert_id, _auth()) is False
+    assert summary.status == "unread"
+    assert summary.pending_update is True
+    sent = deliver_due(store, notifier, datetime(2026, 11, 28, 11, 30))
+    assert sent == [summary.alert_id]
+    assert summary.pending_update is False
+    assert store.has_delivered(MANAGER, "item-fict-002") is True
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["item_count"] == 2
+    assert mark_read(store, summary.alert_id, _auth()) is True
+    assert summary.status == "read"
+    assert deliver_due(store, notifier, datetime(2026, 11, 28, 11, 30)) == []
+    assert summary.status == "read"
 
 
 # --- M14: IAM re-verified before due send; identity from auth context ---
@@ -561,3 +619,55 @@ def test_m14_unauthenticated_mark_read_refused():
     with pytest.raises(PermissionError):
         mark_read(store, alert.alert_id, MANAGER)
     assert alert.status == "unread"
+
+
+# --- M18: every actual send re-verifies IAM, including appends ---
+
+class _CountingNotifier(StaffNotificationStub):
+    """Counts real send invocations (M12 in-place updates hide repeats
+    in the record list, so the record count cannot tell them apart)."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def send(self, alert, recipients):
+        self.calls += 1
+        return super().send(alert, recipients)
+
+
+def test_m18_append_after_becoming_member_reverifies_iam():
+    """M18 counterexample: employee -> member, then append an item.
+
+    Appending to an already-sent unread summary re-sends at once, so
+    that path must re-verify IAM exactly like a due send: while IAM
+    reports the manager as a member, no send happens (the cached
+    employee identity is never reused), the new item stays registered
+    but undelivered, and the summary is flagged pending_update. Once
+    IAM reports employee again, the due retry sends the updated
+    summary once, with a freshly resolved recipient.
+    """
+    store, _ = make_env()
+    counting = _CountingNotifier()
+    iam = _FlippingIam()
+    summary = approve(make_match("item-fict-001"), MORNING, store,
+                      counting, iam=iam)
+    assert counting.calls == 1
+    iam.account_type_value = "member"
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, counting, iam=iam)
+    assert counting.calls == 1
+    assert len(summary.items) == 2
+    assert summary.pending_update is True
+    assert store.has_registered(MANAGER, "item-fict-002") is True
+    assert store.has_delivered(MANAGER, "item-fict-002") is False
+    iam.account_type_value = "employee"
+    sent = deliver_due(store, counting, datetime(2026, 11, 28, 11, 30),
+                       iam=iam)
+    assert sent == [summary.alert_id]
+    assert counting.calls == 2
+    assert summary.pending_update is False
+    assert store.has_delivered(MANAGER, "item-fict-002") is True
+    assert summary.recipients[0].account_type == "employee"
+    assert len(counting.sent) == 1
+    assert counting.sent[0]["item_count"] == 2

@@ -27,8 +27,17 @@ M12: an updated summary posts a second notification record instead
     is reminded twice about the same summary.
 M13: deliver_due skips the IAM re-check -> a due summary is sent
     even after IAM reports the manager as a non-employee account.
+M14: a read summary is replaced by a second summary instead of
+    being re-opened -> AC1 (3 items, 1 summary, even after read)
+    is violated.
+M15: mark_read ignores pending_update -> a summary closed while
+    its update is still pending is resurrected as unread by the
+    later retry.
+M16: an append re-send skips the IAM re-check -> the update is sent
+    to a manager IAM now reports as a non-employee account, on the
+    stale cached identity.
 Run: python3 scripts/mutation_check.py
-Exit 0 only if all 13 mutations are caught.
+Exit 0 only if all 16 mutations are caught.
 """
 from __future__ import annotations
 
@@ -209,7 +218,7 @@ def m9_due_delivery_repeats():
 
     notifier.send = counting_send  # type: ignore[method-assign]
 
-    def buggy_send(store, notifier, summary, now):
+    def buggy_send(store, notifier, summary, now, iam=None):
         # Bug: sends but never flips the status, so the summary stays
         # due and the next delivery round sends it again.
         notifier.send(summary, summary.recipients)
@@ -334,6 +343,115 @@ def m13_due_send_skips_iam_recheck():
     return sent != []
 
 
+def m14_read_creates_second_summary():
+    """M14: a read summary is replaced by a second summary (old M1)."""
+    store, notifier = make_env()
+    orig = store.find_today_summary
+
+    def buggy_find(manager_id, day):
+        # Bug: a read summary is invisible to the merge, so a later
+        # item starts a second summary for the same manager-day.
+        found = orig(manager_id, day)
+        return None if (found is not None and found.status == "read") else found
+
+    store.find_today_summary = buggy_find  # type: ignore[method-assign]
+    try:
+        al.process_approval(make_match("item-fict-001"), MORNING, store, notifier)
+        al.process_approval(make_match("item-fict-002"),
+                            datetime(2026, 11, 28, 11, 0), store, notifier)
+        al.mark_read(store, store.alerts[0].alert_id, _auth())
+        al.process_approval(make_match("item-fict-003"),
+                            datetime(2026, 11, 28, 12, 0), store, notifier)
+    finally:
+        store.find_today_summary = orig
+    # Buggy code leaves two summaries for one manager-day: AC1 is
+    # violated even though each summary alone looks fine.
+    return len(store.alerts) != 1
+
+
+def m15_mark_read_ignores_pending_update():
+    """M15: mark_read closes a summary whose update is still pending."""
+    store, notifier = make_env()
+
+    class FailingNotifier(StaffNotificationStub):
+        def send(self, alert, recipients):
+            raise RuntimeError("fictional send failure")
+
+    summary = al.process_approval(make_match("item-fict-001"), MORNING,
+                                  store, notifier)
+    failing = FailingNotifier()
+    al.process_approval(make_match("item-fict-002"),
+                        datetime(2026, 11, 28, 11, 0), store, failing)
+    orig = al.mark_read
+
+    def buggy_mark_read(store, alert_id, auth):
+        # Bug: closes the summary without checking pending_update.
+        alert = store.get(alert_id)
+        if alert is None or alert.status != "unread":
+            return False
+        alert.status = "read"
+        return True
+
+    al.mark_read = buggy_mark_read  # type: ignore[assignment]
+    try:
+        buggy_mark_read(store, summary.alert_id, _auth())
+        read_after_close = summary.status
+        _, working = make_env()
+        al.deliver_due(store, working, datetime(2026, 11, 28, 11, 30))
+    finally:
+        al.mark_read = orig
+    # Buggy code lets the retry resurrect the read summary as unread.
+    return read_after_close == "read" and summary.status != "read"
+
+
+def m16_append_send_skips_iam_recheck():
+    """M16: an append re-send skips the IAM re-check (M18 guard off)."""
+    store, notifier = make_env()
+
+    class FlippingIam:
+        def __init__(self):
+            self.value = "employee"
+
+        def account_type(self, manager_id):
+            return self.value
+
+    iam = FlippingIam()
+    calls = {"n": 0}
+    real_send = notifier.send
+
+    def counting_send(alert, recipients):
+        calls["n"] += 1
+        return real_send(alert, recipients)
+
+    notifier.send = counting_send  # type: ignore[method-assign]
+    al.process_approval(make_match("item-fict-001"), MORNING, store,
+                        notifier, iam=iam)
+    iam.value = "member"
+    orig = al._send_summary
+
+    def buggy_send(store, notifier, summary, now, iam=None):
+        # Bug: sends to the cached recipients without re-checking IAM.
+        notifier.send(summary, summary.recipients)
+        summary.sent_at = now
+        summary.status = "unread"
+        summary.pending_update = False
+        for item in summary.items:
+            store.mark_item_delivered(summary.manager_id, item.item_id)
+        return True
+
+    al._send_summary = buggy_send  # type: ignore[assignment]
+    try:
+        al.process_approval(make_match("item-fict-002"),
+                            datetime(2026, 11, 28, 11, 0), store,
+                            notifier, iam=iam)
+    finally:
+        al._send_summary = orig
+        notifier.send = real_send
+    # Buggy code sends the update to a manager IAM now reports as a
+    # member, on the stale cached employee identity.
+    return calls["n"] != 1
+
+
 def main() -> int:
     results = [
         check("M1", m1_merge_disabled()),
@@ -349,6 +467,9 @@ def main() -> int:
         check("M11", m11_pending_update_never_flagged()),
         check("M12", m12_update_posts_second_record()),
         check("M13", m13_due_send_skips_iam_recheck()),
+        check("M14", m14_read_creates_second_summary()),
+        check("M15", m15_mark_read_ignores_pending_update()),
+        check("M16", m16_append_send_skips_iam_recheck()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"

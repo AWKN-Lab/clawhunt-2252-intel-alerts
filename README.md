@@ -25,15 +25,17 @@ per responsible manager (`manager_id`):
   re-sends the updated summary under the same notification id
   (the summary's `alert_id`): the notification stub overwrites the
   record in place instead of posting a second reminder. "One summary
-  a day" (AC1) means one open (scheduled / unread) summary per
-  manager-day; a read summary is closed, so a later item starts a
-  fresh summary with its own notification id;
+  a day" (AC1) means exactly one summary per manager-day (M16): a
+  read summary is re-opened by a later item and re-sent under the
+  same notification id, never replaced by a second summary;
 - if that update re-send fails, the summary stays unread and is
   flagged pending update, so the due scan retries it later instead
-  of silently losing the new item;
-- `deliver_due(now)` re-verifies the recipient through IAM before
-  every due send and skips the send if IAM now reports a
-  non-employee account;
+  of silently losing the new item; a pending summary cannot be
+  marked read until the retry succeeds (M17);
+- every actual send re-verifies the recipient through IAM
+  immediately before sending (M18, single gate in `_send_summary`):
+  an append re-send is checked exactly like a due send, and the
+  send is refused if IAM now reports a non-employee account;
 - an evening approval never merges into the daytime summary: it goes
   into the next-day 09:00 summary, sent by `deliver_due(now)` /
   `run_due_deliveries(now)` when its send time arrives;
@@ -61,9 +63,9 @@ SELFTEST: PASS
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 44 passed
-python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (13/13 caught)
-python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (29 functions)
+python3 -m pytest -q tests/            # 47 passed
+python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (16/16 caught)
+python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (28 functions)
 ```
 
 Python 3.11+ is required. If no interpreter with pytest is found,
@@ -90,7 +92,7 @@ The venv lives inside the repo (home directory), never under /tmp.
   two-state dedup keys (registered / delivered), `due_summaries`
   (due scheduled summaries plus unread summaries with a failed
   update pending retry).
-- `tests/test_intel_alerts.py` — 44 tests, including the 4 acceptance
+- `tests/test_intel_alerts.py` — 47 tests, including the 4 acceptance
   criteria (AC1 daily merge, AC2 no duplicate, AC3 18:00/09:00 with
   injected times, AC4 employee-only recipients) and the rework cases
   M1 (sent-then-append, read-then-append), M2 (mixed time bands),
@@ -98,8 +100,10 @@ The venv lives inside the repo (home directory), never under /tmp.
   M10 (due delivery, repeat scheduling), M12 (same notification id,
   update overwrites in place), M13 (failed update flagged and
   retried), M14 (IAM re-verified before due send, identity from
-  authenticated session).
-- `scripts/mutation_check.py` — 13 mutations, each must be caught.
+  authenticated session), M16 (strict AC1: read re-opens the same
+  summary), M17 (pending update cannot be closed), M18 (every send
+  re-verifies IAM, including append re-sends).
+- `scripts/mutation_check.py` — 16 mutations, each must be caught.
 - `scripts/check_recipients.py` — guard: employee-only send path, no
   member-send function, recipients built as employee accounts.
 - `evidence/` — original run logs.
@@ -150,16 +154,17 @@ The venv lives inside the repo (home directory), never under /tmp.
   is production wiring (see "Integration points").
 - The 18:00/09:00 rule uses the injected approval time; the platform
   timezone is a question for the core team (see the proposal).
-- Summary update rule (M1/M12): an item merged into a sent-but-unread
+- Summary update rule (M1/M12/M16): an item merged into a sent-but-unread
   summary re-sends the updated summary under the same notification
-  id; an item arriving after the summary was read starts a fresh
-  summary for the same day. AC1 "one summary a day" means one open
-  (scheduled / unread) summary per manager-day, not one record per
-  day in total.
-- Update-failure retry (M13): a failed update re-send leaves the
+  id; an item arriving after the summary was read re-opens the same
+  summary and re-sends under the same notification id. AC1 "one
+  summary a day" means exactly one summary per manager-day.
+- Update-failure retry (M13/M17): a failed update re-send leaves the
   summary unread and flagged pending update; the due scan retries it.
-- Identity re-check (M14): the due send re-verifies IAM; query and
-  read accept only an authenticated session context.
+  A pending summary cannot be marked read until the retry succeeds.
+- Identity re-check (M14/M18): every actual send re-verifies IAM in
+  `_send_summary`, the single send gate; query and read accept only
+  an authenticated session context.
 - The due-delivery function is proven inside the sample only;
   production still needs the scheduler wired to a real cron or
   delayed queue (see "Integration points").

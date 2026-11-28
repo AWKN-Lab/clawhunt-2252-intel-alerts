@@ -13,8 +13,11 @@ Rules implemented here (all covered by tests/test_intel_alerts.py):
 Rework (M1/M2/M4/M10):
 - M1 summary update: a new item merged into an already-sent but still
   unread summary re-sends the updated summary; a new item arriving
-  after the summary was read starts a fresh summary, never silently
-  merges into the read record.
+  after the summary was read re-opens the same summary (M16: AC1
+  allows exactly one summary per manager-day, read or not) and
+  re-sends the updated version under the same notification id, never
+  silently merges into the read record and never starts a second
+  summary for the same day.
 - M2 mixed time bands: an evening (after 18:00) approval never merges
   into the daytime summary; it goes into the next-day 09:00 summary.
   The merge key is the scheduled-send day, not the approval day.
@@ -28,14 +31,33 @@ Rework (M1/M2/M4/M10):
   the summary's stable notification_id (its alert_id); the
   notification stub overwrites the record under that id in place
   instead of posting a second reminder. AC1 "one summary a day"
-  means one open (scheduled / unread) summary per manager-day; a
-  read summary is closed, so a later item starts a fresh summary.
+  means exactly one summary per manager-day (M16): a read summary
+  is re-opened by a later item, never replaced by a second summary.
 - M13 failed-update retry: an update re-send that fails leaves the
   summary unread and flags it pending_update, so due_summaries()
   picks it up for a later retry instead of forgetting the new item.
 - M14 identity re-check: deliver_due re-verifies the recipient
   through IAM before every due send; query and read take the viewer
   identity only from an authenticated AuthContext (see src/auth.py).
+- M16 strict AC1: one summary per manager-day, no exception for a
+  read summary. A later item re-opens the day's summary (status back
+  to unread) and re-sends the updated version under the same
+  notification_id; no second summary and no second notification
+  record are ever created for the same manager-day.
+- M17 pending-update close rule: a summary whose update re-send
+  failed (pending_update) cannot be marked read. It stays unread
+  until the retry succeeds and clears the flag; otherwise the retry
+  would resurrect a read summary as unread. One state rule governs
+  every transition: pending_update implies unread, enforced in
+  mark_read(); due_summaries() trusts that invariant.
+- M18 single send gate: _send_summary() is the only place that
+  actually sends. It re-verifies the recipient through IAM
+  immediately before every send and refreshes the cached recipients,
+  so an append-to-unread re-send from process_approval() is checked
+  exactly like a due send; deliver_due() no longer pre-checks
+  separately. If IAM now reports a non-employee account, the send
+  is refused and an unread summary is flagged pending_update for a
+  later retry, exactly like any other send failure.
 """
 from __future__ import annotations
 
@@ -84,16 +106,27 @@ def resolve_recipients(manager_id: str, iam=None) -> list[Account]:
 
 
 def _send_summary(store: AlertStore, notifier: StaffNotificationStub,
-                  summary: IntelAlert, now: datetime) -> bool:
-    """Send one summary; mark delivered only on success (M4, M13).
+                  summary: IntelAlert, now: datetime, iam=None) -> bool:
+    """Send one summary; mark delivered only on success (M4, M13, M18).
 
-    Returns True when the notification was sent. On any send failure
-    returns False and leaves the summary retryable: a first send that
-    fails keeps the summary scheduled (M4); an update re-send of an
-    already-sent (unread) summary that fails keeps the summary unread
-    and flags it pending_update (M13) so due_summaries() picks it up
-    for a later retry. On success the pending_update flag is cleared.
+    The single send gate (M18): the recipient identity is re-verified
+    through IAM immediately before every actual send, and the cached
+    recipients are refreshed from that result, so no send path can
+    reuse a stale employee identity. If IAM now reports a
+    non-employee account the send is refused and treated exactly like
+    any other send failure: a first send that fails keeps the summary
+    scheduled (M4); an update re-send of an already-sent (unread)
+    summary that fails keeps the summary unread and flags it
+    pending_update (M13) so due_summaries() picks it up for a later
+    retry. On success the pending_update flag is cleared.
     """
+    try:
+        account = resolve_employee_account(summary.manager_id, iam=iam)
+    except NonEmployeeRecipientError:
+        if summary.status == "unread":
+            summary.pending_update = True
+        return False
+    summary.recipients = [account]
     try:
         notifier.send(summary, summary.recipients)
     except Exception:
@@ -139,9 +172,13 @@ def process_approval(match: Match, approved_at: datetime,
     )
     summary = store.find_today_summary(match.manager_id, target_day)
     if summary is not None and summary.status == "read":
-        # M1: a read summary never absorbs new items; look for a later
-        # open summary for the same day, else start a fresh one.
-        summary = store.find_open_summary(match.manager_id, target_day)
+        # M16: strict AC1 -- exactly one summary per manager-day, and
+        # a read summary is no exception. A later item re-opens the
+        # day's summary (back to unread) instead of starting a second
+        # one; the re-send below delivers the updated version under
+        # the same notification id, so the manager is never reminded
+        # twice about the same day.
+        summary.status = "unread"
     created = summary is None
     if summary is None:
         summary = IntelAlert(
@@ -161,24 +198,27 @@ def process_approval(match: Match, approved_at: datetime,
         # stays scheduled for the next-day 09:00 delivery.
         if (summary.scheduled_send_at is not None
                 and summary.scheduled_send_at <= approved_at):
-            _send_summary(store, notifier, summary, approved_at)
+            _send_summary(store, notifier, summary, approved_at, iam=iam)
     elif summary.status == "scheduled":
         # Merged into a pending summary whose send time has arrived
         # (e.g. a next-day 09:00 summary joined by a morning approval):
         # send it now instead of leaving it unsent.
         if (summary.scheduled_send_at is not None
                 and summary.scheduled_send_at <= approved_at):
-            _send_summary(store, notifier, summary, approved_at)
+            _send_summary(store, notifier, summary, approved_at, iam=iam)
     elif summary.status == "unread":
-        # M1: already sent but still unread: re-send the updated
-        # summary so the new item actually reaches the manager.
-        _send_summary(store, notifier, summary, approved_at)
+        # M1/M16: already sent but still unread, or re-opened after
+        # read: re-send the updated summary so the new item actually
+        # reaches the manager. _send_summary re-verifies IAM first
+        # (M18), so a manager who stopped being an employee is not
+        # sent to on a stale cached identity.
+        _send_summary(store, notifier, summary, approved_at, iam=iam)
     return summary
 
 
 def deliver_due(store: AlertStore, notifier: StaffNotificationStub,
                 now: datetime, iam=None) -> list[str]:
-    """Send every due summary whose send time has arrived (M10, M14).
+    """Send every due summary whose send time has arrived (M10, M14, M18).
 
     Only summaries still marked scheduled and due are sent, plus
     unread summaries whose update re-send failed and is pending
@@ -186,20 +226,17 @@ def deliver_due(store: AlertStore, notifier: StaffNotificationStub,
     clears pending_update), so calling this twice for the same due
     time sends each summary exactly once. A failed send leaves the
     summary scheduled / pending for a later retry.
-    Before sending each summary, the recipient identity is
-    re-verified through IAM (M14): if IAM now reports the manager
-    as a non-employee account, the summary is skipped -- not sent,
-    not marked delivered -- and stays due for a later retry.
+    The recipient identity is re-verified through IAM immediately
+    before every actual send (M18), inside _send_summary(), the
+    single send gate: if IAM now reports the manager as a
+    non-employee account, the summary is not sent, not marked
+    delivered, and stays due for a later retry. There is no separate
+    pre-check here, so every send path runs the same check.
     Returns the alert ids actually sent.
     """
     sent_ids: list[str] = []
     for summary in store.due_summaries(now):
-        try:
-            account = resolve_employee_account(summary.manager_id, iam=iam)
-        except NonEmployeeRecipientError:
-            continue
-        summary.recipients = [account]
-        if _send_summary(store, notifier, summary, now):
+        if _send_summary(store, notifier, summary, now, iam=iam):
             sent_ids.append(summary.alert_id)
     return sent_ids
 
@@ -216,10 +253,18 @@ def mark_read(store: AlertStore, alert_id: str, auth: AuthContext) -> bool:
     The viewer identity comes from the authenticated session
     (:class:`AuthContext`, M14): an unauthenticated context raises
     PermissionError and nothing is read or changed.
+
+    One state rule (M17): a summary whose update re-send failed and
+    is still pending (pending_update) cannot be marked read. Closing
+    it now would let the later retry resurrect it as unread, so the
+    close is refused until the retry succeeds and clears the flag.
+    Returns False in that case, and the summary stays unread.
     """
     viewer_manager_id = require_authenticated_manager(auth)
     alert = store.get(alert_id)
     if alert is None or alert.manager_id != viewer_manager_id:
+        return False
+    if alert.pending_update:
         return False
     if alert.status == "unread":
         alert.status = "read"

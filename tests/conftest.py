@@ -31,8 +31,8 @@ def make_env():
     return AlertStore(), StaffNotificationStub()
 
 
-def approve(match, at, store, notifier):
-    return process_approval(match, at, store, notifier)
+def approve(match, at, store, notifier, iam=None):
+    return process_approval(match, at, store, notifier, iam=iam)
 
 
 MORNING = datetime(2026, 11, 28, 10, 30)

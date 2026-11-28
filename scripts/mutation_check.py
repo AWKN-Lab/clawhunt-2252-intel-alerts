@@ -16,8 +16,12 @@ M6: urgent flag never set -> a deadline 2 days out is not urgent.
 M7: ownership filter removed -> list_alerts leaks another manager's
     alert to the viewer.
 M8: mark_read is a no-op -> viewing never changes the status to read.
+M9: due delivery never flips status -> deliver_due sends the same due
+    summary twice instead of once.
+M10: a failed send still marks delivered -> the item can never retry
+    and the notification is silently lost.
 Run: python3 scripts/mutation_check.py
-Exit 0 only if all 8 mutations are caught.
+Exit 0 only if all 10 mutations are caught.
 """
 from __future__ import annotations
 
@@ -59,13 +63,16 @@ def m1_merge_disabled():
 
 def m2_dedup_disabled():
     store, notifier = make_env()
-    orig = store.has_delivered
+    orig_delivered = store.has_delivered
+    orig_registered = store.has_registered
     store.has_delivered = lambda *a, **k: False  # type: ignore[method-assign]
+    store.has_registered = lambda *a, **k: False  # type: ignore[method-assign]
     try:
         al.process_approval(make_match(), MORNING, store, notifier)
         al.process_approval(make_match(), MORNING, store, notifier)
     finally:
-        store.has_delivered = orig
+        store.has_delivered = orig_delivered
+        store.has_registered = orig_registered
     # Buggy code appends the same item twice to the summary.
     return len(store.alerts[0].items) != 1
 
@@ -174,6 +181,45 @@ def m8_mark_read_noop():
     return alert.status != "read"
 
 
+def m9_due_delivery_repeats():
+    store, notifier = make_env()
+    alert = al.process_approval(make_match(), EVENING, store, notifier)
+    orig = al._send_summary
+
+    def buggy_send(store, notifier, summary, now):
+        # Bug: sends but never flips the status, so the summary stays
+        # due and the next delivery round sends it again.
+        notifier.send(summary, summary.recipients)
+        return True
+
+    al._send_summary = buggy_send  # type: ignore[assignment]
+    try:
+        al.deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0))
+        al.deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0))
+    finally:
+        al._send_summary = orig
+    # Buggy code sends the same due summary twice.
+    return len(notifier.sent) != 1
+
+
+def m10_failed_send_marks_delivered():
+    store, _ = make_env()
+
+    class FailingNotifier(StaffNotificationStub):
+        def send(self, alert, recipients):
+            raise RuntimeError("fictional send failure")
+
+    failing = FailingNotifier()
+    alert = al.process_approval(make_match(), MORNING, store, failing)
+    # Correct code: the failed send leaves the item undelivered, and a
+    # retry with a working notifier delivers it exactly once.
+    if store.has_delivered(MANAGER, "item-fict-001"):
+        return False
+    _, working = make_env()
+    sent = al.deliver_due(store, working, MORNING)
+    return sent == [alert.alert_id] and len(working.sent) == 1
+
+
 def main() -> int:
     results = [
         check("M1", m1_merge_disabled()),
@@ -184,6 +230,8 @@ def main() -> int:
         check("M6", m6_urgent_never_set()),
         check("M7", m7_ownership_filter_removed()),
         check("M8", m8_mark_read_noop()),
+        check("M9", m9_due_delivery_repeats()),
+        check("M10", m10_failed_send_marks_delivered()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"

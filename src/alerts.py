@@ -8,12 +8,28 @@ Rules implemented here (all covered by tests/test_intel_alerts.py):
 - a deadline within 3 days is marked urgent;
 - the same item is alerted to the same manager only once;
 - approvals after 18:00 are sent at 09:00 the next day;
-- recipients are employee accounts only (see notifications.py).
+- recipients are employee accounts only (see notifications.py, iam.py).
+
+Rework (M1/M2/M4/M10):
+- M1 summary update: a new item merged into an already-sent but still
+  unread summary re-sends the updated summary; a new item arriving
+  after the summary was read starts a fresh summary, never silently
+  merges into the read record.
+- M2 mixed time bands: an evening (after 18:00) approval never merges
+  into the daytime summary; it goes into the next-day 09:00 summary.
+  The merge key is the scheduled-send day, not the approval day.
+- M4 two-state dedup: an item is registered when accepted into a
+  summary and marked delivered only after a successful send; a failed
+  send leaves the summary scheduled so it can be retried.
+- M10 due delivery: deliver_due(now) / run_due_deliveries(now) scans
+  due scheduled summaries and actually sends them; a due summary is
+  sent exactly once even if delivery is scheduled twice.
 """
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 
+from .iam import resolve_employee_account
 from .models import Account, AlertItem, IntelAlert, Match
 from .notifications import StaffNotificationStub
 from .store import AlertStore
@@ -42,16 +58,41 @@ def next_send_time(approved_at: datetime) -> datetime:
     return approved_at
 
 
-def resolve_recipients(manager_id: str) -> list[Account]:
-    """Manager's staff account. Only employee accounts are ever returned."""
-    return [Account(account_id="emp-" + manager_id,
-                     account_type="employee",
-                     name="manager " + manager_id)]
+def resolve_recipients(manager_id: str, iam=None) -> list[Account]:
+    """Manager's staff account, resolved through the IAM lookup (M3).
+
+    The account type comes from the IAM result, never from a
+    caller-supplied value: this function takes no account type input,
+    and ``Match`` carries no account type field. The ``emp-`` id is
+    only the test stub's construction for a verified employee; see
+    :mod:`src.iam` for the simulation boundary and the S2-IAM wiring.
+    """
+    return [resolve_employee_account(manager_id, iam=iam)]
+
+
+def _send_summary(store: AlertStore, notifier: StaffNotificationStub,
+                  summary: IntelAlert, now: datetime) -> bool:
+    """Send one summary; mark delivered only on success (M4).
+
+    Returns True when the notification was sent. On any send failure
+    returns False and leaves the summary scheduled (status, sent_at
+    and the delivered keys untouched) so a later delivery can retry.
+    """
+    try:
+        notifier.send(summary, summary.recipients)
+    except Exception:
+        return False
+    summary.sent_at = now
+    summary.status = "unread"
+    for item in summary.items:
+        store.mark_item_delivered(summary.manager_id, item.item_id)
+    return True
 
 
 def process_approval(match: Match, approved_at: datetime,
                      store: AlertStore,
-                     notifier: StaffNotificationStub) -> IntelAlert | None:
+                     notifier: StaffNotificationStub,
+                     iam=None) -> IntelAlert | None:
     """Generate (or merge into) the day's summary alert for one approval.
 
     Returns the summary alert, or None when the match is not alertable.
@@ -60,8 +101,15 @@ def process_approval(match: Match, approved_at: datetime,
     """
     if not is_high_relevance(match):
         return None
-    if store.has_delivered(match.manager_id, match.item_id):
-        return store.find_today_summary(match.manager_id, approved_at.date())
+    # M2: the merge key is the scheduled-send day, so an evening
+    # approval lands in the next-day 09:00 summary, never in the
+    # daytime summary that was already sent.
+    send_at = next_send_time(approved_at)
+    target_day = send_at.date()
+    if (store.has_delivered(match.manager_id, match.item_id)
+            or store.has_registered(match.manager_id, match.item_id)):
+        return (store.find_summary_with_item(match.manager_id, match.item_id)
+                or store.find_today_summary(match.manager_id, target_day))
     item = AlertItem(
         item_id=match.item_id,
         title=match.title,
@@ -70,30 +118,66 @@ def process_approval(match: Match, approved_at: datetime,
         source_url=match.source_url,
         urgent=is_urgent(match.deadline, approved_at.date()),
     )
-    summary = store.find_today_summary(match.manager_id, approved_at.date())
+    summary = store.find_today_summary(match.manager_id, target_day)
+    if summary is not None and summary.status == "read":
+        # M1: a read summary never absorbs new items; look for a later
+        # open summary for the same day, else start a fresh one.
+        summary = store.find_open_summary(match.manager_id, target_day)
     created = summary is None
     if summary is None:
         summary = IntelAlert(
             alert_id=store.next_id(),
             manager_id=match.manager_id,
-            day=approved_at.date(),
-            scheduled_send_at=next_send_time(approved_at),
-            recipients=resolve_recipients(match.manager_id),
+            day=target_day,
+            scheduled_send_at=send_at,
+            recipients=resolve_recipients(match.manager_id, iam=iam),
         )
         summary.items.append(item)
         store.add(summary)
     else:
         summary.items.append(item)
-        store.mark_item_delivered(match.manager_id, match.item_id)
-    # Only a newly created summary is sent at once; merging a later item
-    # into an already-sent summary updates the stored summary, it does
-    # not send a second notification for the same day.
-    if (created and summary.scheduled_send_at is not None
-            and summary.scheduled_send_at <= approved_at):
-        notifier.send(summary, summary.recipients)
-        summary.sent_at = approved_at
-        summary.status = "unread"
+        store.register_item(match.manager_id, match.item_id)
+    if created:
+        # Only a summary due now is sent at once; an evening approval
+        # stays scheduled for the next-day 09:00 delivery.
+        if (summary.scheduled_send_at is not None
+                and summary.scheduled_send_at <= approved_at):
+            _send_summary(store, notifier, summary, approved_at)
+    elif summary.status == "scheduled":
+        # Merged into a pending summary whose send time has arrived
+        # (e.g. a next-day 09:00 summary joined by a morning approval):
+        # send it now instead of leaving it unsent.
+        if (summary.scheduled_send_at is not None
+                and summary.scheduled_send_at <= approved_at):
+            _send_summary(store, notifier, summary, approved_at)
+    elif summary.status == "unread":
+        # M1: already sent but still unread: re-send the updated
+        # summary so the new item actually reaches the manager.
+        _send_summary(store, notifier, summary, approved_at)
     return summary
+
+
+def deliver_due(store: AlertStore, notifier: StaffNotificationStub,
+                now: datetime) -> list[str]:
+    """Send every scheduled summary whose send time has arrived (M10).
+
+    Only summaries still marked scheduled and due are sent; a
+    successful send flips the status to unread, so calling this twice
+    for the same due time sends each summary exactly once. A failed
+    send leaves the summary scheduled for a later retry.
+    Returns the alert ids actually sent.
+    """
+    sent_ids: list[str] = []
+    for summary in store.due_summaries(now):
+        if _send_summary(store, notifier, summary, now):
+            sent_ids.append(summary.alert_id)
+    return sent_ids
+
+
+def run_due_deliveries(store: AlertStore, notifier: StaffNotificationStub,
+                       now: datetime) -> list[str]:
+    """Alias for :func:`deliver_due` (due-delivery scheduler entry)."""
+    return deliver_due(store, notifier, now)
 
 
 def mark_read(store: AlertStore, alert_id: str, viewer_manager_id: str) -> bool:

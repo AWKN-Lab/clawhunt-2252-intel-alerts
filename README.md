@@ -19,7 +19,17 @@ per responsible manager (`manager_id`):
 - approvals after 18:00 are sent at 09:00 the next day;
 - alerts go through the platform station-notification interface (stub
   here, see "Integration points") to employee accounts only, never to
-  member accounts;
+  member accounts; the account type comes from the IAM lookup
+  (`src/iam.py`, test stub for S2-IAM), never from caller input;
+- a new item merged into an already-sent but still unread summary
+  re-sends the updated summary; a new item arriving after the summary
+  was read starts a fresh summary;
+- an evening approval never merges into the daytime summary: it goes
+  into the next-day 09:00 summary, sent by `deliver_due(now)` /
+  `run_due_deliveries(now)` when its send time arrives;
+- dedup keys have two states: registered when an item enters a
+  summary, delivered only after a successful send, so a failed send
+  can be retried instead of silently losing the notification;
 - after a manager views an alert in the workbench its status becomes
   `read`;
 - `GET /api/intel/alerts?status=` lists only the viewer's own records.
@@ -39,9 +49,9 @@ SELFTEST: PASS
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 23 passed
-python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (8/8 caught)
-python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (17 functions)
+python3 -m pytest -q tests/            # 36 passed
+python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (10/10 caught)
+python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (27 functions)
 ```
 
 Python 3.11+ is required. If no interpreter with pytest is found,
@@ -52,16 +62,23 @@ The venv lives inside the repo (home directory), never under /tmp.
 
 - `src/models.py` — `Match`, `IntelAlert`, `AlertItem`, `Account`.
 - `src/alerts.py` — generation, daily merge, dedup, 18:00/09:00
-  scheduling, `mark_read`.
+  scheduling, `mark_read`, `deliver_due` / `run_due_deliveries`.
+- `src/iam.py` — trusted identity lookup boundary (test stub for
+  S2-IAM); `resolve_employee_account` is the only place recipients
+  are built, and its account type comes from the IAM result.
 - `src/notifications.py` — station-notification stub; refuses any
   non-employee recipient.
 - `src/query.py` — `list_alerts`: only the viewer's own records, with
   an optional `status` filter.
-- `src/store.py` — in-memory store (production swaps in SQLAlchemy).
-- `tests/test_intel_alerts.py` — 23 tests, including the 4 acceptance
+- `src/store.py` — in-memory store (production swaps in SQLAlchemy);
+  two-state dedup keys (registered / delivered), `due_summaries`.
+- `tests/test_intel_alerts.py` — 36 tests, including the 4 acceptance
   criteria (AC1 daily merge, AC2 no duplicate, AC3 18:00/09:00 with
-  injected times, AC4 employee-only recipients).
-- `scripts/mutation_check.py` — 8 mutations, each must be caught.
+  injected times, AC4 employee-only recipients) and the rework cases
+  M1 (sent-then-append, read-then-append), M2 (mixed time bands),
+  M3 (forged identity, IAM member refusal), M4 (failed send retry),
+  M10 (due delivery, repeat scheduling).
+- `scripts/mutation_check.py` — 10 mutations, each must be caught.
 - `scripts/check_recipients.py` — guard: employee-only send path, no
   member-send function, recipients built as employee accounts.
 - `evidence/` — original run logs.
@@ -73,6 +90,15 @@ The venv lives inside the repo (home directory), never under /tmp.
   simulate 18:00/09:00 without a wall clock).
 - `src/alerts.py:next_send_time` — 18:00 cutoff / next-day 09:00 rule.
   Production must confirm the platform timezone for the cutoff.
+- `src/alerts.py:deliver_due` / `run_due_deliveries` — due-delivery
+  scheduler: scan scheduled summaries whose send time has arrived and
+  send them. Production wires this to the real scheduler (cron or
+  delayed queue); the sample only proves the function itself, it is
+  not a production schedule.
+- `src/iam.py:IamLookupStub` — replace with a real S2-IAM client; the
+  stub reports every fixture manager as employee and must never be
+  used as proof of a real account. Caller-supplied account types are
+  never accepted anywhere in this sample.
 - `src/notifications.py:StaffNotificationStub.send` — replace with a
   client for the real station-notification endpoint; keep the
   `send(alert, recipients)` shape and the employee-only refusal.
@@ -92,6 +118,9 @@ The venv lives inside the repo (home directory), never under /tmp.
   is production wiring (see "Integration points").
 - The 18:00/09:00 rule uses the injected approval time; the platform
   timezone is a question for the core team (see the proposal).
-- Whether a merged item added to an already-sent daily summary triggers
-  a re-send is not re-sent by this sample; the stored summary is
-  updated instead.
+- Summary update rule (M1): an item merged into a sent-but-unread
+  summary re-sends the updated summary; an item arriving after the
+  summary was read starts a fresh summary for the same day.
+- The due-delivery function is proven inside the sample only;
+  production still needs the scheduler wired to a real cron or
+  delayed queue (see "Integration points").

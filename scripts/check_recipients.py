@@ -48,8 +48,14 @@ def employee_check_present():
 
 
 def recipients_employee_only():
-    source = (SRC / "alerts.py").read_text(encoding="utf-8")
-    return 'account_type="employee"' in source or "account_type='employee'" in source
+    alerts_src = (SRC / "alerts.py").read_text(encoding="utf-8")
+    iam_src = (SRC / "iam.py").read_text(encoding="utf-8")
+    # Recipients are built only through the IAM resolution (M3): the
+    # IAM module builds the account as employee, and alerts.py takes
+    # no caller-supplied account type.
+    return ("resolve_employee_account" in alerts_src
+            and 'account_type="employee"' in iam_src
+            and "S2-IAM" in iam_src)
 
 
 def main() -> int:

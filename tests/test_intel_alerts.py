@@ -225,3 +225,175 @@ def test_list_alerts_status_filter():
     mark_read(store, alert.alert_id, MANAGER)
     assert len(list_alerts(store, MANAGER, status="read")) == 1
     assert list_alerts(store, MANAGER, status="unread") == []
+
+
+# --- M1: summary update after send, and after read ---
+
+def test_m1_append_to_sent_unread_summary_resends_updated_version():
+    store, notifier = make_env()
+    approve(make_match("item-fict-001"), MORNING, store, notifier)
+    assert len(notifier.sent) == 1
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, notifier)
+    assert len(store.alerts) == 1
+    assert len(store.alerts[0].items) == 2
+    assert store.alerts[0].status == "unread"
+    # The updated summary is re-sent so the new item reaches the manager.
+    assert len(notifier.sent) == 2
+    assert notifier.sent[-1]["item_count"] == 2
+
+
+def test_m1_append_after_read_creates_new_summary():
+    store, notifier = make_env()
+    first = approve(make_match("item-fict-001"), MORNING, store, notifier)
+    assert mark_read(store, first.alert_id, MANAGER) is True
+    second = approve(make_match("item-fict-002"),
+                     datetime(2026, 11, 28, 11, 0), store, notifier)
+    assert len(store.alerts) == 2
+    assert first.status == "read"
+    assert len(first.items) == 1
+    assert second is not first
+    assert len(second.items) == 1
+    assert second.items[0].item_id == "item-fict-002"
+    assert second.status == "unread"
+    assert len(notifier.sent) == 2
+
+
+def test_m1_append_to_pending_summary_does_not_send_early():
+    store, notifier = make_env()
+    approve(make_match("item-fict-001"), EVENING, store, notifier)
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 19, 0),
+            store, notifier)
+    assert len(store.alerts) == 1
+    assert len(store.alerts[0].items) == 2
+    assert store.alerts[0].status == "scheduled"
+    assert notifier.sent == []
+
+
+# --- M2: daytime summary sent, evening approval goes to next day ---
+
+def test_m2_evening_approval_after_daytime_summary_goes_to_next_day():
+    store, notifier = make_env()
+    approve(make_match("item-fict-001"), MORNING, store, notifier)
+    assert len(notifier.sent) == 1
+    second = approve(make_match("item-fict-002"), EVENING, store, notifier)
+    assert len(store.alerts) == 2
+    assert second.day == date(2026, 11, 29)
+    assert second.scheduled_send_at == datetime(2026, 11, 29, 9, 0)
+    assert second.status == "scheduled"
+    assert len(second.items) == 1
+    # The daytime summary was not polluted with the evening item.
+    assert len(store.alerts[0].items) == 1
+    assert len(notifier.sent) == 1
+
+
+def test_m2_next_day_summary_sent_at_0900_by_deliver_due():
+    from src.alerts import deliver_due
+    store, notifier = make_env()
+    approve(make_match("item-fict-001"), MORNING, store, notifier)
+    approve(make_match("item-fict-002"), EVENING, store, notifier)
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0)) == [
+        store.alerts[1].alert_id]
+    assert len(notifier.sent) == 2
+    assert store.alerts[1].status == "unread"
+
+
+# --- M3: forged identity refused, IAM result authoritative ---
+
+def test_m3_forged_emp_prefix_with_member_type_refused():
+    notifier = StaffNotificationStub()
+    forged = Account(account_id="emp-" + MANAGER, account_type="member",
+                     name="forged member")
+    store, _ = make_env()
+    alert = approve(make_match(), MORNING, store, StaffNotificationStub())
+    with pytest.raises(NonEmployeeRecipientError):
+        notifier.send(alert, [forged])
+    assert notifier.sent == []
+
+
+class _MemberIam:
+    def account_type(self, manager_id):
+        return "member"
+
+
+def test_m3_iam_reports_member_refuses_approval():
+    store, notifier = make_env()
+    with pytest.raises(NonEmployeeRecipientError):
+        approve(make_match(), MORNING, store, notifier, iam=_MemberIam())
+    assert store.alerts == []
+    assert notifier.sent == []
+
+
+def test_m3_match_carries_no_caller_account_type():
+    # The caller cannot smuggle an account type in: Match has no such
+    # field, and resolve_recipients takes no account type argument.
+    assert not hasattr(make_match(), "account_type")
+
+
+# --- M4: registered vs delivered, failed send retries ---
+
+class _FailingNotifier(StaffNotificationStub):
+    def send(self, alert, recipients):
+        raise RuntimeError("fictional send failure")
+
+
+def test_m4_failed_send_leaves_item_undelivered_and_retry_succeeds():
+    from src.alerts import deliver_due
+    store, _ = make_env()
+    failing = _FailingNotifier()
+    summary = approve(make_match(), MORNING, store, failing)
+    assert summary is not None
+    assert summary.status == "scheduled"
+    assert summary.sent_at is None
+    assert store.has_registered(MANAGER, "item-fict-001") is True
+    assert store.has_delivered(MANAGER, "item-fict-001") is False
+    _, working = make_env()
+    assert deliver_due(store, working, MORNING) == [summary.alert_id]
+    assert len(working.sent) == 1
+    assert summary.status == "unread"
+    assert store.has_delivered(MANAGER, "item-fict-001") is True
+
+
+def test_m4_registered_not_delivered_before_send():
+    store, notifier = make_env()
+    approve(make_match(), EVENING, store, notifier)
+    assert store.has_registered(MANAGER, "item-fict-001") is True
+    assert store.has_delivered(MANAGER, "item-fict-001") is False
+    assert notifier.sent == []
+
+
+# --- M10: due-delivery scheduler ---
+
+def test_m10_due_summary_sent_once_on_repeat_schedule():
+    from src.alerts import deliver_due, run_due_deliveries
+    store, notifier = make_env()
+    approve(make_match(), EVENING, store, notifier)
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 8, 59)) == []
+    assert len(notifier.sent) == 0
+    sent = run_due_deliveries(store, notifier, datetime(2026, 11, 29, 9, 0))
+    assert sent == [store.alerts[0].alert_id]
+    assert len(notifier.sent) == 1
+    assert store.alerts[0].status == "unread"
+    # Scheduling the same due summary again must not send twice.
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0)) == []
+    assert len(notifier.sent) == 1
+
+
+def test_m10_not_due_not_sent():
+    from src.alerts import deliver_due
+    store, notifier = make_env()
+    approve(make_match(), EVENING, store, notifier)
+    assert deliver_due(store, notifier, datetime(2026, 11, 28, 23, 0)) == []
+    assert notifier.sent == []
+    assert store.alerts[0].status == "scheduled"
+
+
+def test_m10_morning_merge_into_due_pending_summary_sends():
+    store, notifier = make_env()
+    approve(make_match("item-fict-001"), EVENING, store, notifier)
+    merged = approve(make_match("item-fict-002"),
+                     datetime(2026, 11, 29, 10, 30), store, notifier)
+    assert len(store.alerts) == 1
+    assert len(merged.items) == 2
+    assert merged.status == "unread"
+    assert len(notifier.sent) == 1

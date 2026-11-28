@@ -24,14 +24,27 @@ Rework (M1/M2/M4/M10):
 - M10 due delivery: deliver_due(now) / run_due_deliveries(now) scans
   due scheduled summaries and actually sends them; a due summary is
   sent exactly once even if delivery is scheduled twice.
+- M12 same-notification update: a re-sent update of a summary keeps
+  the summary's stable notification_id (its alert_id); the
+  notification stub overwrites the record under that id in place
+  instead of posting a second reminder. AC1 "one summary a day"
+  means one open (scheduled / unread) summary per manager-day; a
+  read summary is closed, so a later item starts a fresh summary.
+- M13 failed-update retry: an update re-send that fails leaves the
+  summary unread and flags it pending_update, so due_summaries()
+  picks it up for a later retry instead of forgetting the new item.
+- M14 identity re-check: deliver_due re-verifies the recipient
+  through IAM before every due send; query and read take the viewer
+  identity only from an authenticated AuthContext (see src/auth.py).
 """
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
 
+from .auth import AuthContext, require_authenticated_manager
 from .iam import resolve_employee_account
 from .models import Account, AlertItem, IntelAlert, Match
-from .notifications import StaffNotificationStub
+from .notifications import NonEmployeeRecipientError, StaffNotificationStub
 from .store import AlertStore
 
 HIGH_RELEVANCE_SCORE = 85
@@ -72,18 +85,24 @@ def resolve_recipients(manager_id: str, iam=None) -> list[Account]:
 
 def _send_summary(store: AlertStore, notifier: StaffNotificationStub,
                   summary: IntelAlert, now: datetime) -> bool:
-    """Send one summary; mark delivered only on success (M4).
+    """Send one summary; mark delivered only on success (M4, M13).
 
     Returns True when the notification was sent. On any send failure
-    returns False and leaves the summary scheduled (status, sent_at
-    and the delivered keys untouched) so a later delivery can retry.
+    returns False and leaves the summary retryable: a first send that
+    fails keeps the summary scheduled (M4); an update re-send of an
+    already-sent (unread) summary that fails keeps the summary unread
+    and flags it pending_update (M13) so due_summaries() picks it up
+    for a later retry. On success the pending_update flag is cleared.
     """
     try:
         notifier.send(summary, summary.recipients)
     except Exception:
+        if summary.status == "unread":
+            summary.pending_update = True
         return False
     summary.sent_at = now
     summary.status = "unread"
+    summary.pending_update = False
     for item in summary.items:
         store.mark_item_delivered(summary.manager_id, item.item_id)
     return True
@@ -158,30 +177,47 @@ def process_approval(match: Match, approved_at: datetime,
 
 
 def deliver_due(store: AlertStore, notifier: StaffNotificationStub,
-                now: datetime) -> list[str]:
-    """Send every scheduled summary whose send time has arrived (M10).
+                now: datetime, iam=None) -> list[str]:
+    """Send every due summary whose send time has arrived (M10, M14).
 
-    Only summaries still marked scheduled and due are sent; a
-    successful send flips the status to unread, so calling this twice
-    for the same due time sends each summary exactly once. A failed
-    send leaves the summary scheduled for a later retry.
+    Only summaries still marked scheduled and due are sent, plus
+    unread summaries whose update re-send failed and is pending
+    retry (M13); a successful send flips the status to unread (or
+    clears pending_update), so calling this twice for the same due
+    time sends each summary exactly once. A failed send leaves the
+    summary scheduled / pending for a later retry.
+    Before sending each summary, the recipient identity is
+    re-verified through IAM (M14): if IAM now reports the manager
+    as a non-employee account, the summary is skipped -- not sent,
+    not marked delivered -- and stays due for a later retry.
     Returns the alert ids actually sent.
     """
     sent_ids: list[str] = []
     for summary in store.due_summaries(now):
+        try:
+            account = resolve_employee_account(summary.manager_id, iam=iam)
+        except NonEmployeeRecipientError:
+            continue
+        summary.recipients = [account]
         if _send_summary(store, notifier, summary, now):
             sent_ids.append(summary.alert_id)
     return sent_ids
 
 
 def run_due_deliveries(store: AlertStore, notifier: StaffNotificationStub,
-                       now: datetime) -> list[str]:
+                       now: datetime, iam=None) -> list[str]:
     """Alias for :func:`deliver_due` (due-delivery scheduler entry)."""
-    return deliver_due(store, notifier, now)
+    return deliver_due(store, notifier, now, iam=iam)
 
 
-def mark_read(store: AlertStore, alert_id: str, viewer_manager_id: str) -> bool:
-    """Mark an alert read after the manager views it. Only the owner may."""
+def mark_read(store: AlertStore, alert_id: str, auth: AuthContext) -> bool:
+    """Mark an alert read after the manager views it. Only the owner may.
+
+    The viewer identity comes from the authenticated session
+    (:class:`AuthContext`, M14): an unauthenticated context raises
+    PermissionError and nothing is read or changed.
+    """
+    viewer_manager_id = require_authenticated_manager(auth)
     alert = store.get(alert_id)
     if alert is None or alert.manager_id != viewer_manager_id:
         return False

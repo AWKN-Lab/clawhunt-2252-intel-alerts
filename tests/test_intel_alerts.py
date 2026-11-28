@@ -12,10 +12,16 @@ import pytest
 
 from conftest import (EVENING, MANAGER, MORNING, OTHER_MANAGER, approve,
                       make_env, make_match)
-from src.alerts import is_urgent, mark_read, next_send_time
+from src.alerts import deliver_due, is_urgent, mark_read, next_send_time
+from src.auth import AuthContext
 from src.models import Account
 from src.notifications import NonEmployeeRecipientError, StaffNotificationStub
 from src.query import list_alerts
+
+
+def _auth(manager_id=MANAGER, authenticated=True):
+    """Authenticated session stand-in for the viewer (M14)."""
+    return AuthContext(manager_id=manager_id, authenticated=authenticated)
 
 
 def three_items():
@@ -196,14 +202,14 @@ def test_confirmed_status_generates_alert():
 def test_mark_read_after_viewing():
     store, notifier = make_env()
     alert = approve(make_match(), MORNING, store, notifier)
-    assert mark_read(store, alert.alert_id, MANAGER) is True
+    assert mark_read(store, alert.alert_id, _auth()) is True
     assert alert.status == "read"
 
 
 def test_mark_read_by_other_manager_refused():
     store, notifier = make_env()
     alert = approve(make_match(), MORNING, store, notifier)
-    assert mark_read(store, alert.alert_id, OTHER_MANAGER) is False
+    assert mark_read(store, alert.alert_id, _auth(OTHER_MANAGER)) is False
     assert alert.status == "unread"
 
 
@@ -212,7 +218,7 @@ def test_list_alerts_only_own_records():
     approve(make_match(manager_id=MANAGER), MORNING, store, notifier)
     approve(make_match(item_id="item-fict-002", manager_id=OTHER_MANAGER),
             MORNING, store, notifier)
-    mine = list_alerts(store, MANAGER)
+    mine = list_alerts(store, _auth())
     assert len(mine) == 1
     assert mine[0].manager_id == MANAGER
 
@@ -220,11 +226,11 @@ def test_list_alerts_only_own_records():
 def test_list_alerts_status_filter():
     store, notifier = make_env()
     alert = approve(make_match(), MORNING, store, notifier)
-    assert len(list_alerts(store, MANAGER, status="unread")) == 1
-    assert list_alerts(store, MANAGER, status="read") == []
-    mark_read(store, alert.alert_id, MANAGER)
-    assert len(list_alerts(store, MANAGER, status="read")) == 1
-    assert list_alerts(store, MANAGER, status="unread") == []
+    assert len(list_alerts(store, _auth(), status="unread")) == 1
+    assert list_alerts(store, _auth(), status="read") == []
+    mark_read(store, alert.alert_id, _auth())
+    assert len(list_alerts(store, _auth(), status="read")) == 1
+    assert list_alerts(store, _auth(), status="unread") == []
 
 
 # --- M1: summary update after send, and after read ---
@@ -238,15 +244,18 @@ def test_m1_append_to_sent_unread_summary_resends_updated_version():
     assert len(store.alerts) == 1
     assert len(store.alerts[0].items) == 2
     assert store.alerts[0].status == "unread"
-    # The updated summary is re-sent so the new item reaches the manager.
-    assert len(notifier.sent) == 2
-    assert notifier.sent[-1]["item_count"] == 2
+    # M12: the updated summary is re-sent under the SAME notification
+    # id, so the stub overwrites the one record in place instead of
+    # posting a second reminder for the same summary.
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == store.alerts[0].alert_id
+    assert notifier.sent[0]["item_count"] == 2
 
 
 def test_m1_append_after_read_creates_new_summary():
     store, notifier = make_env()
     first = approve(make_match("item-fict-001"), MORNING, store, notifier)
-    assert mark_read(store, first.alert_id, MANAGER) is True
+    assert mark_read(store, first.alert_id, _auth()) is True
     second = approve(make_match("item-fict-002"),
                      datetime(2026, 11, 28, 11, 0), store, notifier)
     assert len(store.alerts) == 2
@@ -397,3 +406,158 @@ def test_m10_morning_merge_into_due_pending_summary_sends():
     assert len(merged.items) == 2
     assert merged.status == "unread"
     assert len(notifier.sent) == 1
+
+
+# --- M12: one notification id per summary, update overwrites in place ---
+
+def test_m12_resend_updates_same_notification_id():
+    """M12: an updated summary re-sends under the same notification id.
+
+    The notification record is overwritten in place: still one
+    record for the summary, with the new item count. No second
+    reminder for the same summary is ever posted.
+    """
+    store, notifier = make_env()
+    summary = approve(make_match("item-fict-001"), MORNING, store, notifier)
+    first_id = notifier.sent[0]["notification_id"]
+    assert first_id == summary.alert_id
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, notifier)
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == first_id
+    assert notifier.sent[0]["notification_id"] == summary.notification_id
+    assert notifier.sent[0]["item_count"] == 2
+
+
+def test_m12_read_summary_new_notification_id():
+    """M12: a fresh summary after read gets its own notification id.
+
+    The read summary's record is never overwritten by the new
+    summary, and the new summary does not remind about the old items.
+    """
+    store, notifier = make_env()
+    first = approve(make_match("item-fict-001"), MORNING, store, notifier)
+    assert mark_read(store, first.alert_id, _auth()) is True
+    second = approve(make_match("item-fict-002"),
+                     datetime(2026, 11, 28, 11, 0), store, notifier)
+    assert second.notification_id != first.notification_id
+    ids = [r["notification_id"] for r in notifier.sent]
+    assert ids == [first.alert_id, second.alert_id]
+    assert notifier.sent[0]["item_count"] == 1
+    assert notifier.sent[1]["item_count"] == 1
+
+
+# --- M13: failed update re-send is flagged and retried ---
+
+def test_m13_failed_update_flags_pending_and_retries_via_deliver_due():
+    """M13: a failed update re-send is retried by deliver_due.
+
+    The summary stays unread with pending_update set; due_summaries
+    picks it up even though it is not scheduled, and a working
+    notifier delivers the updated summary exactly once under the
+    same notification id.
+    """
+    store, notifier = make_env()
+    summary = approve(make_match("item-fict-001"), MORNING, store, notifier)
+    assert summary.status == "unread"
+    failing = _FailingNotifier()
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, failing)
+    assert len(summary.items) == 2
+    assert summary.status == "unread"
+    assert summary.pending_update is True
+    assert store.has_registered(MANAGER, "item-fict-002") is True
+    assert store.has_delivered(MANAGER, "item-fict-002") is False
+    # The failed update must be retried by the due scan, not forgotten.
+    assert summary in store.due_summaries(datetime(2026, 11, 28, 11, 30))
+    sent = deliver_due(store, notifier, datetime(2026, 11, 28, 11, 30))
+    assert sent == [summary.alert_id]
+    assert summary.pending_update is False
+    assert store.has_delivered(MANAGER, "item-fict-002") is True
+    assert len(notifier.sent) == 1
+    assert notifier.sent[0]["notification_id"] == summary.alert_id
+    assert notifier.sent[0]["item_count"] == 2
+    # A second due scan sends nothing more.
+    assert deliver_due(store, notifier, datetime(2026, 11, 28, 11, 30)) == []
+
+
+def test_m13_failed_update_keeps_new_item_registered_not_delivered():
+    """M13: a failed update loses neither the item nor the retry."""
+    store, _ = make_env()
+    failing = _FailingNotifier()
+    summary = approve(make_match("item-fict-001"), MORNING, store,
+                      StaffNotificationStub())
+    approve(make_match("item-fict-002"), datetime(2026, 11, 28, 11, 0),
+            store, failing)
+    assert [i.item_id for i in summary.items] == ["item-fict-001",
+                                                  "item-fict-002"]
+    assert summary.pending_update is True
+    assert summary.sent_at == MORNING
+
+
+# --- M14: IAM re-verified before due send; identity from auth context ---
+
+class _FlippingIam:
+    """IAM stub whose reported account type can change mid-test."""
+
+    def __init__(self):
+        self.account_type_value = "employee"
+
+    def account_type(self, manager_id):
+        return self.account_type_value
+
+
+def test_m14_due_send_reverifies_iam():
+    """M14: deliver_due re-checks IAM before sending each summary."""
+    store, notifier = make_env()
+    iam = _FlippingIam()
+    approve(make_match(), EVENING, store, notifier, iam=iam)
+    # The manager stopped being an employee before the due time:
+    # the due send must be skipped, not sent, not marked delivered.
+    iam.account_type_value = "member"
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0),
+                       iam=iam) == []
+    assert notifier.sent == []
+    assert store.alerts[0].status == "scheduled"
+    assert store.has_delivered(MANAGER, "item-fict-001") is False
+    # IAM reports employee again: the same due summary now sends.
+    iam.account_type_value = "employee"
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0),
+                       iam=iam) == [store.alerts[0].alert_id]
+    assert len(notifier.sent) == 1
+    assert store.alerts[0].status == "unread"
+
+
+def test_m14_due_send_skips_when_iam_reports_member():
+    """M14: a due summary is never sent to a non-employee account."""
+    store, notifier = make_env()
+    iam = _FlippingIam()
+    iam.account_type_value = "member"
+    approve(make_match(), EVENING, store, notifier, iam=_FlippingIam())
+    assert deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0),
+                       iam=iam) == []
+    assert notifier.sent == []
+    assert store.alerts[0].status == "scheduled"
+
+
+def test_m14_unauthenticated_list_refused():
+    """M14: query without an authenticated session returns nothing."""
+    store, notifier = make_env()
+    approve(make_match(), MORNING, store, notifier)
+    with pytest.raises(PermissionError):
+        list_alerts(store, _auth(authenticated=False))
+    with pytest.raises(PermissionError):
+        list_alerts(store, _auth(manager_id=""))
+    with pytest.raises(PermissionError):
+        list_alerts(store, MANAGER)
+
+
+def test_m14_unauthenticated_mark_read_refused():
+    """M14: read without an authenticated session changes nothing."""
+    store, notifier = make_env()
+    alert = approve(make_match(), MORNING, store, notifier)
+    with pytest.raises(PermissionError):
+        mark_read(store, alert.alert_id, _auth(authenticated=False))
+    with pytest.raises(PermissionError):
+        mark_read(store, alert.alert_id, MANAGER)
+    assert alert.status == "unread"

@@ -20,8 +20,15 @@ M9: due delivery never flips status -> deliver_due sends the same due
     summary twice instead of once.
 M10: a failed send still marks delivered -> the item can never retry
     and the notification is silently lost.
+M11: a failed update re-send never flags pending_update -> the new
+    item is never retried by deliver_due and is silently lost.
+M12: an updated summary posts a second notification record instead
+    of overwriting the one under its notification id -> the manager
+    is reminded twice about the same summary.
+M13: deliver_due skips the IAM re-check -> a due summary is sent
+    even after IAM reports the manager as a non-employee account.
 Run: python3 scripts/mutation_check.py
-Exit 0 only if all 10 mutations are caught.
+Exit 0 only if all 13 mutations are caught.
 """
 from __future__ import annotations
 
@@ -34,12 +41,17 @@ sys.path.insert(0, str(ROOT))
 
 import src.alerts as al  # noqa: E402
 import src.query as qy  # noqa: E402
+from src.auth import AuthContext  # noqa: E402
 from src.models import Account  # noqa: E402
 from src.notifications import NonEmployeeRecipientError, StaffNotificationStub  # noqa: E402
 from src.store import AlertStore  # noqa: E402
 from tests.conftest import EVENING, MANAGER, MORNING, make_env, make_match  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tests"))
+
+
+def _auth(manager_id=MANAGER):
+    return AuthContext(manager_id=manager_id, authenticated=True)
 
 
 def check(name, violated):
@@ -153,7 +165,7 @@ def m7_ownership_filter_removed():
                         MORNING, store, notifier)
     orig = qy.list_alerts
 
-    def buggy_list(store, viewer_manager_id, status=None):
+    def buggy_list(store, auth, status=None):
         # Bug: the viewer filter is dropped; everyone sees everything.
         result = list(store.alerts)
         if status is not None:
@@ -162,7 +174,7 @@ def m7_ownership_filter_removed():
 
     qy.list_alerts = buggy_list  # type: ignore[assignment]
     try:
-        leaked = qy.list_alerts(store, MANAGER)
+        leaked = qy.list_alerts(store, _auth())
     finally:
         qy.list_alerts = orig
     return len(leaked) != 1
@@ -174,7 +186,7 @@ def m8_mark_read_noop():
     orig = al.mark_read
     al.mark_read = lambda *a, **k: True  # type: ignore[assignment]
     try:
-        al.mark_read(store, alert.alert_id, MANAGER)
+        al.mark_read(store, alert.alert_id, _auth())
     finally:
         al.mark_read = orig
     # Buggy mark_read reports success but never changes the status.
@@ -185,6 +197,17 @@ def m9_due_delivery_repeats():
     store, notifier = make_env()
     alert = al.process_approval(make_match(), EVENING, store, notifier)
     orig = al._send_summary
+    # Count real send invocations: the M12 in-place update means two
+    # sends of the same summary leave one record, so the record count
+    # can no longer tell a repeat send apart. Count calls instead.
+    calls = {"n": 0}
+    real_send = notifier.send
+
+    def counting_send(alert, recipients):
+        calls["n"] += 1
+        return real_send(alert, recipients)
+
+    notifier.send = counting_send  # type: ignore[method-assign]
 
     def buggy_send(store, notifier, summary, now):
         # Bug: sends but never flips the status, so the summary stays
@@ -198,8 +221,9 @@ def m9_due_delivery_repeats():
         al.deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0))
     finally:
         al._send_summary = orig
-    # Buggy code sends the same due summary twice.
-    return len(notifier.sent) != 1
+        notifier.send = real_send
+    # Buggy code invokes the send twice for the same due summary.
+    return calls["n"] != 1
 
 
 def m10_failed_send_marks_delivered():
@@ -220,6 +244,96 @@ def m10_failed_send_marks_delivered():
     return sent == [alert.alert_id] and len(working.sent) == 1
 
 
+def m11_pending_update_never_flagged():
+    """M11: a failed update re-send is never flagged for retry."""
+    store, notifier = make_env()
+
+    class FailingNotifier(StaffNotificationStub):
+        def send(self, alert, recipients):
+            raise RuntimeError("fictional send failure")
+
+    summary = al.process_approval(make_match("item-fict-001"), MORNING,
+                                  store, notifier)
+    failing = FailingNotifier()
+    al.process_approval(make_match("item-fict-002"),
+                        datetime(2026, 11, 28, 11, 0), store, failing)
+    # Bug: due_summaries ignores pending_update, so the failed update
+    # is never retried even though the new item is still undelivered.
+    orig = store.due_summaries
+
+    def buggy_due(now):
+        return [a for a in store.alerts
+                if a.status == "scheduled"
+                and a.scheduled_send_at is not None
+                and a.scheduled_send_at <= now]
+
+    store.due_summaries = buggy_due  # type: ignore[method-assign]
+    try:
+        _, working = make_env()
+        sent = al.deliver_due(store, working, datetime(2026, 11, 28, 11, 30))
+    finally:
+        store.due_summaries = orig
+    # Buggy code never retries: nothing sent, item still undelivered.
+    return sent == [] and not store.has_delivered(MANAGER, "item-fict-002")
+
+
+def m12_update_posts_second_record():
+    """M12: an updated summary posts a second reminder record."""
+    store, _ = make_env()
+
+    class AppendingNotifier(StaffNotificationStub):
+        def send(self, alert, recipients):
+            # Bug: always appends, never overwrites the record under
+            # the summary's notification id.
+            record = {
+                "notification_id": alert.notification_id,
+                "alert_id": alert.alert_id,
+                "manager_id": alert.manager_id,
+                "recipient_ids": [r.account_id for r in recipients],
+                "item_count": len(alert.items),
+            }
+            self.sent.append(record)
+            return record
+
+    notifier = AppendingNotifier()
+    summary = al.process_approval(make_match("item-fict-001"), MORNING,
+                                  store, notifier)
+    al.process_approval(make_match("item-fict-002"),
+                        datetime(2026, 11, 28, 11, 0), store, notifier)
+    same_id = [r for r in notifier.sent
+               if r["notification_id"] == summary.alert_id]
+    # Buggy code leaves two records under one notification id.
+    return len(same_id) != 1
+
+
+def m13_due_send_skips_iam_recheck():
+    """M13: deliver_due sends even after IAM reports non-employee."""
+    store, notifier = make_env()
+
+    class FlippingIam:
+        def __init__(self):
+            self.value = "employee"
+
+        def account_type(self, manager_id):
+            return self.value
+
+    iam = FlippingIam()
+    al.process_approval(make_match(), EVENING, store, notifier, iam=iam)
+    iam.value = "member"
+    orig = al.resolve_employee_account
+    al.resolve_employee_account = (  # type: ignore[assignment]
+        lambda manager_id, iam=None: Account(
+            account_id="emp-" + manager_id, account_type="employee",
+            name="manager " + manager_id))
+    try:
+        sent = al.deliver_due(store, notifier, datetime(2026, 11, 29, 9, 0),
+                              iam=iam)
+    finally:
+        al.resolve_employee_account = orig
+    # Buggy code sends to the manager IAM now reports as a member.
+    return sent != []
+
+
 def main() -> int:
     results = [
         check("M1", m1_merge_disabled()),
@@ -232,6 +346,9 @@ def main() -> int:
         check("M8", m8_mark_read_noop()),
         check("M9", m9_due_delivery_repeats()),
         check("M10", m10_failed_send_marks_delivered()),
+        check("M11", m11_pending_update_never_flagged()),
+        check("M12", m12_update_posts_second_record()),
+        check("M13", m13_due_send_skips_iam_recheck()),
     ]
     caught = sum(results)
     print("MUTATION CHECK: %s (%d/%d caught)"

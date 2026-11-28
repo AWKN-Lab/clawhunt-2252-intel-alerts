@@ -74,11 +74,22 @@ class AlertStore:
         return None
 
     def due_summaries(self, now: datetime) -> list[IntelAlert]:
-        """Summaries whose scheduled send time has arrived (M10)."""
-        return [a for a in self.alerts
-                if a.status == "scheduled"
-                and a.scheduled_send_at is not None
-                and a.scheduled_send_at <= now]
+        """Summaries whose send time has arrived (M10, M13).
+
+        Scheduled summaries whose scheduled_send_at has arrived, plus
+        unread summaries whose update re-send failed and is still
+        pending (pending_update). A plain unread summary is never
+        returned here: only a failed update is retried.
+        """
+        due: list[IntelAlert] = []
+        for a in self.alerts:
+            if (a.status == "scheduled"
+                    and a.scheduled_send_at is not None
+                    and a.scheduled_send_at <= now):
+                due.append(a)
+            elif a.pending_update:
+                due.append(a)
+        return due
 
     def get(self, alert_id: str) -> IntelAlert | None:
         for alert in self.alerts:

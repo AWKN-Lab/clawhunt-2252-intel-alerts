@@ -48,6 +48,23 @@ class IntelAlert:
     scheduled_send_at: datetime | None = None
     sent_at: datetime | None = None
     recipients: list[Account] = field(default_factory=list)
+    # M13: True when an update re-send of an already-sent (unread)
+    # summary failed; the summary stays unread and due_summaries()
+    # picks it up so a later delivery can retry the update.
+    pending_update: bool = False
+
+    @property
+    def notification_id(self) -> str:
+        """Stable notification identity for this summary (M12).
+
+        A re-sent update of the same summary carries the same
+        notification_id, so the station-notification endpoint
+        overwrites the earlier reminder instead of posting a second
+        reminder for the same summary. A fresh summary (e.g. one
+        started after the previous summary was read) has a different
+        alert_id and therefore a different notification_id.
+        """
+        return self.alert_id
 
     def titles(self) -> list[str]:
         return [item.title for item in self.items]

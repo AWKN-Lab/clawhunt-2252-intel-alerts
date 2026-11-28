@@ -22,8 +22,18 @@ per responsible manager (`manager_id`):
   member accounts; the account type comes from the IAM lookup
   (`src/iam.py`, test stub for S2-IAM), never from caller input;
 - a new item merged into an already-sent but still unread summary
-  re-sends the updated summary; a new item arriving after the summary
-  was read starts a fresh summary;
+  re-sends the updated summary under the same notification id
+  (the summary's `alert_id`): the notification stub overwrites the
+  record in place instead of posting a second reminder. "One summary
+  a day" (AC1) means one open (scheduled / unread) summary per
+  manager-day; a read summary is closed, so a later item starts a
+  fresh summary with its own notification id;
+- if that update re-send fails, the summary stays unread and is
+  flagged pending update, so the due scan retries it later instead
+  of silently losing the new item;
+- `deliver_due(now)` re-verifies the recipient through IAM before
+  every due send and skips the send if IAM now reports a
+  non-employee account;
 - an evening approval never merges into the daytime summary: it goes
   into the next-day 09:00 summary, sent by `deliver_due(now)` /
   `run_due_deliveries(now)` when its send time arrives;
@@ -32,7 +42,9 @@ per responsible manager (`manager_id`):
   can be retried instead of silently losing the notification;
 - after a manager views an alert in the workbench its status becomes
   `read`;
-- `GET /api/intel/alerts?status=` lists only the viewer's own records.
+- `GET /api/intel/alerts?status=` lists only the viewer's own records;
+  the viewer identity comes from the authenticated session
+  (`src/auth.py:AuthContext`), never from a caller-supplied id.
 
 ## Run
 
@@ -49,9 +61,9 @@ SELFTEST: PASS
 Individual steps:
 
 ```bash
-python3 -m pytest -q tests/            # 36 passed
-python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (10/10 caught)
-python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (27 functions)
+python3 -m pytest -q tests/            # 44 passed
+python3 scripts/mutation_check.py      # MUTATION CHECK: PASS (13/13 caught)
+python3 scripts/check_recipients.py    # RECIPIENT CHECK: PASS (29 functions)
 ```
 
 Python 3.11+ is required. If no interpreter with pytest is found,
@@ -63,22 +75,31 @@ The venv lives inside the repo (home directory), never under /tmp.
 - `src/models.py` — `Match`, `IntelAlert`, `AlertItem`, `Account`.
 - `src/alerts.py` — generation, daily merge, dedup, 18:00/09:00
   scheduling, `mark_read`, `deliver_due` / `run_due_deliveries`.
+- `src/auth.py` — authenticated viewer identity (`AuthContext`,
+  `require_authenticated_manager`): query and read take the viewer
+  from the platform session, never from a caller-supplied id.
 - `src/iam.py` — trusted identity lookup boundary (test stub for
   S2-IAM); `resolve_employee_account` is the only place recipients
   are built, and its account type comes from the IAM result.
 - `src/notifications.py` — station-notification stub; refuses any
-  non-employee recipient.
+  non-employee recipient; re-sends update the record under the
+  summary's notification id in place.
 - `src/query.py` — `list_alerts`: only the viewer's own records, with
-  an optional `status` filter.
+  an optional `status` filter; viewer identity from `AuthContext`.
 - `src/store.py` — in-memory store (production swaps in SQLAlchemy);
-  two-state dedup keys (registered / delivered), `due_summaries`.
-- `tests/test_intel_alerts.py` — 36 tests, including the 4 acceptance
+  two-state dedup keys (registered / delivered), `due_summaries`
+  (due scheduled summaries plus unread summaries with a failed
+  update pending retry).
+- `tests/test_intel_alerts.py` — 44 tests, including the 4 acceptance
   criteria (AC1 daily merge, AC2 no duplicate, AC3 18:00/09:00 with
   injected times, AC4 employee-only recipients) and the rework cases
   M1 (sent-then-append, read-then-append), M2 (mixed time bands),
   M3 (forged identity, IAM member refusal), M4 (failed send retry),
-  M10 (due delivery, repeat scheduling).
-- `scripts/mutation_check.py` — 10 mutations, each must be caught.
+  M10 (due delivery, repeat scheduling), M12 (same notification id,
+  update overwrites in place), M13 (failed update flagged and
+  retried), M14 (IAM re-verified before due send, identity from
+  authenticated session).
+- `scripts/mutation_check.py` — 13 mutations, each must be caught.
 - `scripts/check_recipients.py` — guard: employee-only send path, no
   member-send function, recipients built as employee accounts.
 - `evidence/` — original run logs.
@@ -92,19 +113,30 @@ The venv lives inside the repo (home directory), never under /tmp.
   Production must confirm the platform timezone for the cutoff.
 - `src/alerts.py:deliver_due` / `run_due_deliveries` — due-delivery
   scheduler: scan scheduled summaries whose send time has arrived and
-  send them. Production wires this to the real scheduler (cron or
-  delayed queue); the sample only proves the function itself, it is
-  not a production schedule.
+  send them, plus unread summaries flagged pending update after a
+  failed update re-send. Before each send the recipient is
+  re-verified through IAM (`resolve_employee_account`); a manager
+  IAM now reports as non-employee is skipped, not sent. Production
+  wires this to the real scheduler (cron or delayed queue); the
+  sample only proves the function itself, it is not a production
+  schedule.
+- `src/auth.py:AuthContext` — the viewer identity for query and read
+  comes from the authenticated platform session; production builds
+  it in the FastAPI handler from the session token (verified through
+  S2-IAM), never from a request body or query parameter.
 - `src/iam.py:IamLookupStub` — replace with a real S2-IAM client; the
   stub reports every fixture manager as employee and must never be
   used as proof of a real account. Caller-supplied account types are
   never accepted anywhere in this sample.
 - `src/notifications.py:StaffNotificationStub.send` — replace with a
   client for the real station-notification endpoint; keep the
-  `send(alert, recipients)` shape and the employee-only refusal.
+  `send(alert, recipients)` shape and the employee-only refusal. The
+  real endpoint must support update-by-notification-id: a re-send
+  of an updated summary overwrites the earlier reminder under the
+  same notification id instead of posting a second one.
 - `src/query.py:list_alerts` — backing for
   `GET /api/intel/alerts?status=`; the FastAPI handler must pass the
-  authenticated manager id as `viewer_manager_id`.
+  authenticated session's `AuthContext`, not a raw manager id.
 - `src/store.py:AlertStore` — replace with SQLAlchemy 2 / PostgreSQL 16
   persistence (`intel_alerts` table, common fields `id`, `org_id`,
   `site_id`, `created_at`, `created_by`, `updated_at`, `deleted_at`).
@@ -118,9 +150,16 @@ The venv lives inside the repo (home directory), never under /tmp.
   is production wiring (see "Integration points").
 - The 18:00/09:00 rule uses the injected approval time; the platform
   timezone is a question for the core team (see the proposal).
-- Summary update rule (M1): an item merged into a sent-but-unread
-  summary re-sends the updated summary; an item arriving after the
-  summary was read starts a fresh summary for the same day.
+- Summary update rule (M1/M12): an item merged into a sent-but-unread
+  summary re-sends the updated summary under the same notification
+  id; an item arriving after the summary was read starts a fresh
+  summary for the same day. AC1 "one summary a day" means one open
+  (scheduled / unread) summary per manager-day, not one record per
+  day in total.
+- Update-failure retry (M13): a failed update re-send leaves the
+  summary unread and flagged pending update; the due scan retries it.
+- Identity re-check (M14): the due send re-verifies IAM; query and
+  read accept only an authenticated session context.
 - The due-delivery function is proven inside the sample only;
   production still needs the scheduler wired to a real cron or
   delayed queue (see "Integration points").
